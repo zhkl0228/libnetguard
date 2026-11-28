@@ -135,11 +135,15 @@ App 身份从哪来：
     `getBundleVersion()`，另有 `getPid()`/`getProcessName()`/`getExecutablePath()`。
   - 系统进程代 App 发起的连接（如 Safari 的流量实际由 `com.apple.WebKit.Networking` 发出）报的是
     App 本身，真正持有 socket 的进程在 `getDelegate()` 里。所以按 bundle id 过滤能直接抓到 Safari 的流量。
-  - 只回答 TCP（IPv4）连接，`acceptUdp` 里的 `PacketRequest.queryApplications()` 在 iOS 上始终为空。
-    查不到时守护进程不应答，原因记在设备的 `/var/log/inspectorvpnd.log`（如 `No TCP flow ...`）。
+  - 回答 IPv4 的 TCP 连接和 UDP 流。UDP 只认内核 socket：connect 过的按两端地址匹配，用 sendto 发的
+    （本地 `0.0.0.0`、没有远端，WhatsApp 的就是这种）按本地端口匹配；用户态（Skywalk）的 UDP / QUIC 流
+    没订阅，查不到。查不到时守护进程不应答，原因记在设备的 `/var/log/inspectorvpnd.log`
+    （如 `No TCP flow ...` / `No UDP flow ...`，后面附同端口 socket 的 descriptor 十六进制）。
 - 其它情况都拿不到：macOS / Windows 的 VPN 客户端，socks/http 代理、透明代理、SSL-VPN、Trojan 接入，
   以及用了 `disableNetGuard()` 之后。
-- 查询在客户端发出 SYN 时就异步发出，`queryApplications()` 只是查一张表、不等待：应答还没回来时同样是空数组。
+- 查询在 TCP 的 SYN、UDP 的首个数据报到达时异步发出。客户端回答过一次之后，`queryApplications()` 会等
+  这条查询的应答，最多等到发出后 300ms：`acceptUdp` 紧跟着首包调用，正需要等这一下；到 `acceptTcp` 时
+  应答通常早就到了。到时仍没有就是空数组。客户端一次都没回答过（比如没装 `inspectorvpnd` 的 iOS）就不等。
 
 **按首字节嗅探非 TLS 专有协议**：
 
