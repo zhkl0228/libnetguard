@@ -28,9 +28,19 @@ public class ApplicationDiscoveryResponseTest {
      */
     private static final String CURL = "0306000931302e312e31302e31c13a000e3138332e36302e3131382e32313301bb00000ac100046375726c00982f707269766174652f707265626f6f742f4345384335353942463832314443393439453835454345304237373532304333443842373346333138393145423034394239303741304434433132423138424538444643394245394438323246333044353241343244333433323235443838462f646f70616d696e652d6464665946512f70726f6375727375732f7573722f62696e2f6375726c0000";
 
+    /**
+     * An unconnected UDP socket of WhatsApp Business (local 0.0.0.0:49688, remote 0.0.0.0:0), which names only its
+     * local port; the destination in the query was made up.
+     */
+    private static final String WHATSAPP_BUSINESS_UDP = "0311000931302e312e31302e31c218000c3139382e31382e302e31373101bb00002d550008576861747341707000652f707269766174652f7661722f636f6e7461696e6572732f42756e646c652f4170706c69636174696f6e2f45333731453441322d463931312d343733412d413738462d3031383145444345373233332f57686174734170702e6170702f57686174734170700100186e65742e77686174736170702e5768617473417070534d4201000ee2808e574120427573696e657373010011576861747341707020427573696e65737301000832362e34362e373401000a3131323333373432303400";
+
     private static Packet packet(String daddr, int sport) {
+        return packet(Packet.TCP_PROTOCOL, daddr, sport);
+    }
+
+    private static Packet packet(int protocol, String daddr, int sport) {
         Packet packet = new Packet();
-        packet.protocol = Packet.TCP_PROTOCOL;
+        packet.protocol = protocol;
         packet.saddr = "10.1.10.1";
         packet.sport = sport;
         packet.daddr = daddr;
@@ -96,6 +106,20 @@ public class ApplicationDiscoveryResponseTest {
         assertNull(app.getBundleIdentifier());
         assertNull(app.getDelegate());
         assertEquals(2753, app.getVersionCode());
+    }
+
+    @Test
+    public void testUdpSocket() throws Exception {
+        IOSApplication app = decodeSingle(WHATSAPP_BUSINESS_UDP, packet(Packet.UDP_PROTOCOL, "198.18.0.171", 49688));
+        assertEquals("net.whatsapp.WhatsAppSMB", app.getPackageName());
+        assertEquals("\u200eWA Business", app.getLabel());
+        assertEquals(11605, app.getPid());
+        assertEquals("WhatsApp", app.getProcessName());
+        assertEquals("/private/var/containers/Bundle/Application/E371E4A2-F911-473A-A78F-0181EDCE7233/WhatsApp.app/WhatsApp", app.getExecutablePath());
+        assertEquals("WhatsApp Business", app.getBundleName());
+        assertEquals("26.46.74", app.getShortVersionString());
+        assertEquals("1123374204", app.getBundleVersion());
+        assertNull(app.getDelegate());
     }
 
     @Test

@@ -3,16 +3,16 @@
  * build of InspectorVpn on jailbroken iOS.
  *
  * libnetguard (eu.faircode.netguard.ServiceSinkhole) sends a UDP query for every new TCP
- * connection to the remote address of the tunnel connection, i.e. the local address and
- * port of the InspectorVpnTunnel extension's TCP socket on the device. The extension does
- * not listen there, so this daemon finds that socket and binds a UDP socket to the same
- * address and port (UDP and TCP port spaces are separate), then answers each query with
- * the process that owns the connection.
+ * connection and UDP flow to the remote address of the tunnel connection, i.e. the local
+ * address and port of the InspectorVpnTunnel extension's TCP socket on the device. The
+ * extension does not listen there, so this daemon finds that socket and binds a UDP socket
+ * to the same address and port (UDP and TCP port spaces are separate), then answers each
+ * query with the process that owns the connection.
  *
  * Connection ownership comes from the NetworkStatistics kernel control
- * (com.apple.network.statistics). It covers kernel sockets as well as user space (Skywalk)
- * TCP flows, and reports the effective process of delegated flows (for example Safari for
- * a connection made by com.apple.WebKit.Networking).
+ * (com.apple.network.statistics). It covers kernel TCP and UDP sockets as well as user
+ * space (Skywalk) TCP flows, and reports the effective process of delegated flows (for
+ * example Safari for a connection made by com.apple.WebKit.Networking).
  *
  * Query (eu.faircode.netguard.Packet#sendAllowed, Java DataOutput encoding):
  *   u8 0x1, u8 protocol, UTF saddr, u16 sport, UTF daddr, u16 dport
@@ -63,6 +63,7 @@
 #define QUERY_TYPE 0x1
 #define RESPONSE_TYPE 0x3
 #define IPPROTO_TCP_VALUE 6
+#define IPPROTO_UDP_VALUE 17
 
 /* ---- Private declarations that the iOS SDK does not ship (copied from XNU) ---- */
 
@@ -108,6 +109,7 @@ int proc_name(int pid, void *buffer, uint32_t buffersize);
 #define NSTAT_CONTROL_NAME "com.apple.network.statistics"
 #define NSTAT_PROVIDER_TCP_KERNEL 2
 #define NSTAT_PROVIDER_TCP_USERLAND 3
+#define NSTAT_PROVIDER_UDP_KERNEL 4
 #define NSTAT_MSG_TYPE_SUCCESS 0
 #define NSTAT_MSG_TYPE_ERROR 1
 #define NSTAT_MSG_TYPE_ADD_ALL_SRCS 1002
@@ -213,6 +215,38 @@ typedef struct {
     uint8_t reserved[3];
 } nstat_tcp_descriptor;
 
+typedef struct {
+    uint64_t upid __attribute__((aligned(8)));
+    uint64_t eupid __attribute__((aligned(8)));
+    uint64_t start_timestamp __attribute__((aligned(8)));
+    uint64_t timestamp __attribute__((aligned(8)));
+    activity_bitmap_t activity_bitmap;
+    union {
+        struct sockaddr_in v4;
+        struct sockaddr_in6 v6;
+    } local;
+    union {
+        struct sockaddr_in v4;
+        struct sockaddr_in6 v6;
+    } remote;
+    uint32_t ifindex;
+    uint32_t rcvbufsize;
+    uint32_t rcvbufused;
+    uint32_t traffic_class;
+    uint32_t pid;
+    char pname[64];
+    uint32_t epid;
+    uint8_t uuid[16];
+    uint8_t euuid[16];
+    uint8_t vuuid[16];
+    uint8_t fuuid[16];
+    uid_t persona_id;
+    uid_t uid;
+    uint32_t ifnet_properties;
+    uint8_t fallback_mode;
+    uint8_t reserved[3];
+} nstat_udp_descriptor;
+
 _Static_assert(sizeof(nstat_msg_hdr) == 16, "nstat_msg_hdr");
 _Static_assert(sizeof(nstat_msg_add_all_srcs) == 56, "nstat_msg_add_all_srcs");
 _Static_assert(sizeof(nstat_msg_get_src_description) == 24, "nstat_msg_get_src_description");
@@ -227,6 +261,14 @@ _Static_assert(offsetof(nstat_tcp_descriptor, remote) == 152, "nstat_tcp_descrip
 _Static_assert(offsetof(nstat_tcp_descriptor, pname) == 196, "nstat_tcp_descriptor.pname");
 _Static_assert(offsetof(nstat_tcp_descriptor, uuid) == 260, "nstat_tcp_descriptor.uuid");
 _Static_assert(offsetof(nstat_tcp_descriptor, euuid) == 276, "nstat_tcp_descriptor.euuid");
+_Static_assert(sizeof(nstat_udp_descriptor) == 280, "nstat_udp_descriptor");
+_Static_assert(offsetof(nstat_udp_descriptor, local) == 56, "nstat_udp_descriptor.local");
+_Static_assert(offsetof(nstat_udp_descriptor, remote) == 84, "nstat_udp_descriptor.remote");
+_Static_assert(offsetof(nstat_udp_descriptor, pid) == 128, "nstat_udp_descriptor.pid");
+_Static_assert(offsetof(nstat_udp_descriptor, pname) == 132, "nstat_udp_descriptor.pname");
+_Static_assert(offsetof(nstat_udp_descriptor, epid) == 196, "nstat_udp_descriptor.epid");
+_Static_assert(offsetof(nstat_udp_descriptor, uuid) == 200, "nstat_udp_descriptor.uuid");
+_Static_assert(offsetof(nstat_udp_descriptor, euuid) == 216, "nstat_udp_descriptor.euuid");
 _Static_assert(sizeof(struct proc_uniqidentifierinfo) == 56, "proc_uniqidentifierinfo");
 
 /* ---- Logging ---- */
@@ -300,6 +342,10 @@ static uint64_t nstat_buf[512 * 1024 / sizeof(uint64_t)];
 static struct flow *flows;
 static size_t flow_count;
 static size_t flow_capacity;
+/* UDP sources all come from NSTAT_PROVIDER_UDP_KERNEL. */
+static nstat_udp_descriptor *udp_flows;
+static size_t udp_flow_count;
+static size_t udp_flow_capacity;
 
 static void log_nstat_message(const char *what, const nstat_msg_hdr *hdr, size_t available) {
     size_t len = hdr->length < available ? hdr->length : available;
@@ -310,7 +356,7 @@ static void log_nstat_message(const char *what, const nstat_msg_hdr *hdr, size_t
 }
 
 /*
- * Messages that are not replies to our requests. The kernel announces every new TCP source with
+ * Messages that are not replies to our requests. The kernel announces every new TCP or UDP source with
  * SRC_ADDED, and every closed one with SRC_COUNTS and SRC_DESC flagged CLOSING followed by SRC_REMOVED.
  */
 static void nstat_async(const nstat_msg_hdr *hdr) {
@@ -319,7 +365,8 @@ static void nstat_async(const nstat_msg_hdr *hdr) {
          (hdr->type == NSTAT_MSG_TYPE_SRC_COUNTS && hdr->flags == NSTAT_MSG_HDR_FLAG_CLOSING &&
           hdr->length == NSTAT_MSG_SRC_COUNTS_LENGTH) ||
          (hdr->type == NSTAT_MSG_TYPE_SRC_DESC && hdr->flags == NSTAT_MSG_HDR_FLAG_CLOSING &&
-          hdr->length == sizeof(nstat_msg_src_description_header) + sizeof(nstat_tcp_descriptor)) ||
+          (hdr->length == sizeof(nstat_msg_src_description_header) + sizeof(nstat_tcp_descriptor) ||
+           hdr->length == sizeof(nstat_msg_src_description_header) + sizeof(nstat_udp_descriptor))) ||
          (hdr->type == NSTAT_MSG_TYPE_SRC_REMOVED && hdr->flags == 0 &&
           hdr->length == NSTAT_MSG_SRC_REMOVED_LENGTH))) {
         return;
@@ -331,23 +378,30 @@ static void nstat_async(const nstat_msg_hdr *hdr) {
 }
 
 static bool collect_flow(const nstat_msg_hdr *hdr) {
-    if (hdr->length != sizeof(nstat_msg_src_description_header) + sizeof(nstat_tcp_descriptor)) {
-        log_nstat_message("Unexpected NStat source description length", hdr, hdr->length);
-        return false;
-    }
     const nstat_msg_src_description_header *msg = (const nstat_msg_src_description_header *) hdr;
-    if (msg->provider != NSTAT_PROVIDER_TCP_KERNEL && msg->provider != NSTAT_PROVIDER_TCP_USERLAND) {
-        log_nstat_message("NStat source description from unsubscribed provider", hdr, hdr->length);
-        return false;
+    const uint8_t *desc = (const uint8_t *) hdr + sizeof(*msg);
+    if (hdr->length == sizeof(*msg) + sizeof(nstat_tcp_descriptor) &&
+        (msg->provider == NSTAT_PROVIDER_TCP_KERNEL || msg->provider == NSTAT_PROVIDER_TCP_USERLAND)) {
+        if (flow_count == flow_capacity) {
+            flow_capacity = flow_capacity == 0 ? 256 : flow_capacity * 2;
+            flows = realloc(flows, flow_capacity * sizeof(struct flow));
+        }
+        flows[flow_count].provider = msg->provider;
+        memcpy(&flows[flow_count].desc, desc, sizeof(nstat_tcp_descriptor));
+        flow_count++;
+        return true;
     }
-    if (flow_count == flow_capacity) {
-        flow_capacity = flow_capacity == 0 ? 256 : flow_capacity * 2;
-        flows = realloc(flows, flow_capacity * sizeof(struct flow));
+    if (hdr->length == sizeof(*msg) + sizeof(nstat_udp_descriptor) && msg->provider == NSTAT_PROVIDER_UDP_KERNEL) {
+        if (udp_flow_count == udp_flow_capacity) {
+            udp_flow_capacity = udp_flow_capacity == 0 ? 256 : udp_flow_capacity * 2;
+            udp_flows = realloc(udp_flows, udp_flow_capacity * sizeof(nstat_udp_descriptor));
+        }
+        memcpy(&udp_flows[udp_flow_count], desc, sizeof(nstat_udp_descriptor));
+        udp_flow_count++;
+        return true;
     }
-    flows[flow_count].provider = msg->provider;
-    memcpy(&flows[flow_count].desc, (const uint8_t *) hdr + sizeof(*msg), sizeof(nstat_tcp_descriptor));
-    flow_count++;
-    return true;
+    log_nstat_message("Unexpected NStat source description", hdr, hdr->length);
+    return false;
 }
 
 static bool nstat_send(const void *msg, size_t len) {
@@ -451,7 +505,7 @@ static bool nstat_open(void) {
         log_error("NStat SO_RCVTIMEO failed: errno=%d (%s)", errno, strerror(errno));
         return false;
     }
-    const uint32_t providers[] = {NSTAT_PROVIDER_TCP_KERNEL, NSTAT_PROVIDER_TCP_USERLAND};
+    const uint32_t providers[] = {NSTAT_PROVIDER_TCP_KERNEL, NSTAT_PROVIDER_TCP_USERLAND, NSTAT_PROVIDER_UDP_KERNEL};
     for (size_t i = 0; i < sizeof(providers) / sizeof(providers[0]); i++) {
         nstat_msg_add_all_srcs req;
         memset(&req, 0, sizeof(req));
@@ -469,9 +523,10 @@ static bool nstat_open(void) {
     return true;
 }
 
-/* Reads every TCP flow into `flows`, following the kernel's continuation pacing. */
+/* Reads every TCP flow into `flows` and UDP flow into `udp_flows`, following the kernel's continuation pacing. */
 static bool nstat_snapshot(void) {
     flow_count = 0;
+    udp_flow_count = 0;
     nstat_msg_get_src_description req;
     memset(&req, 0, sizeof(req));
     req.hdr.context = ++nstat_context;
@@ -1049,10 +1104,21 @@ static bool parse_query(const uint8_t *buf, size_t len, struct query *q) {
     return pos == len;
 }
 
-static void answer(const struct binding *b, const struct query *q, const struct sockaddr_in *from) {
-    if (!nstat_snapshot()) {
-        return;
-    }
+/* The owner fields of the flow a query names, from its TCP or UDP descriptor. */
+struct match {
+    uint32_t provider;
+    uint64_t upid;
+    uint64_t eupid;
+    uint32_t pid;
+    uint32_t epid;
+    const char *pname;
+    const uint8_t *uuid;
+    const uint8_t *euuid;
+    const void *desc;
+    size_t desc_len;
+};
+
+static bool match_tcp(const struct query *q, struct match *m) {
     const struct flow *match = NULL;
     size_t matches = 0;
     for (size_t i = 0; i < flow_count; i++) {
@@ -1075,7 +1141,7 @@ static void answer(const struct binding *b, const struct query *q, const struct 
                 free(h);
             }
         }
-        return;
+        return false;
     }
     if (matches > 1) {
         log_error("%zu TCP flows match %s:%u -> %s:%u, not answering", matches, q->saddr, q->sport, q->daddr, q->dport);
@@ -1089,31 +1155,109 @@ static void answer(const struct binding *b, const struct query *q, const struct 
                 free(h);
             }
         }
-        return;
+        return false;
     }
     const nstat_tcp_descriptor *d = &match->desc;
-    uint64_t upid, eupid;
-    if (!flow_upids(match, &upid, &eupid)) {
+    if (!flow_upids(match, &m->upid, &m->eupid)) {
+        return false;
+    }
+    m->provider = match->provider;
+    m->pid = d->pid;
+    m->epid = d->epid;
+    m->pname = d->pname;
+    m->uuid = d->uuid;
+    m->euuid = d->euuid;
+    m->desc = d;
+    m->desc_len = sizeof(*d);
+    return true;
+}
+
+/*
+ * A connected socket names both ends (seen: python3.9 10.1.10.1:57923 -> 192.0.2.1:9). One that sends with
+ * sendto() names neither address, only its local port (seen: python3.9 0.0.0.0:59442 and WhatsApp 0.0.0.0:49833,
+ * both to 0.0.0.0:0).
+ */
+static bool udp_flow_matches(const nstat_udp_descriptor *d, const struct query *q) {
+    if (d->local.v4.sin_family != AF_INET || d->remote.v4.sin_family != AF_INET ||
+        ntohs(d->local.v4.sin_port) != q->sport) {
+        return false;
+    }
+    if (d->remote.v4.sin_addr.s_addr == INADDR_ANY && d->remote.v4.sin_port == 0) {
+        return d->local.v4.sin_addr.s_addr == INADDR_ANY;
+    }
+    return d->local.v4.sin_addr.s_addr == q->src.s_addr && d->remote.v4.sin_addr.s_addr == q->dst.s_addr &&
+           ntohs(d->remote.v4.sin_port) == q->dport;
+}
+
+static bool match_udp(const struct query *q, struct match *m) {
+    const nstat_udp_descriptor *match = NULL;
+    size_t matches = 0;
+    for (size_t i = 0; i < udp_flow_count; i++) {
+        if (udp_flow_matches(&udp_flows[i], q)) {
+            match = &udp_flows[i];
+            matches++;
+        }
+    }
+    if (matches != 1) {
+        if (matches == 0) {
+            log_warn("No UDP flow %s:%u -> %s:%u among %zu flows", q->saddr, q->sport, q->daddr, q->dport,
+                     udp_flow_count);
+        } else {
+            log_error("%zu UDP flows match %s:%u -> %s:%u, not answering", matches, q->saddr, q->sport, q->daddr,
+                      q->dport);
+        }
+        /* sin_port and sin6_port share their offset, so this also lists IPv6 sockets on the port. */
+        for (size_t i = 0; i < udp_flow_count; i++) {
+            const nstat_udp_descriptor *d = &udp_flows[i];
+            if (ntohs(d->local.v4.sin_port) == q->sport) {
+                char *h = hex_alloc(d, sizeof(*d));
+                log_warn("  same local port: pid=%u epid=%u (%s) family=%u descriptor=%s", d->pid, d->epid, d->pname,
+                         d->local.v4.sin_family, h);
+                free(h);
+            }
+        }
+        return false;
+    }
+    /* Kernel sources fill both unique pids (seen: WhatsApp, python3.9). */
+    m->provider = NSTAT_PROVIDER_UDP_KERNEL;
+    m->upid = match->upid;
+    m->eupid = match->eupid;
+    m->pid = match->pid;
+    m->epid = match->epid;
+    m->pname = match->pname;
+    m->uuid = match->uuid;
+    m->euuid = match->euuid;
+    m->desc = match;
+    m->desc_len = sizeof(*match);
+    return true;
+}
+
+static void answer(const struct binding *b, const struct query *q, const struct sockaddr_in *from) {
+    if (!nstat_snapshot()) {
+        return;
+    }
+    struct match m;
+    if (!(q->protocol == IPPROTO_TCP_VALUE ? match_tcp(q, &m) : match_udp(q, &m))) {
         return;
     }
     /* Without an effective unique pid (user space sources) the effective pid tells the delegation apart. */
-    bool delegated = match->provider == NSTAT_PROVIDER_TCP_USERLAND ? d->epid != d->pid : eupid != upid;
-    pid_t owner_pid = (pid_t) d->epid;
-    uint64_t owner_upid = eupid;
-    if (!delegated && memcmp(d->euuid, d->uuid, 16) != 0) {
+    bool delegated = m.provider == NSTAT_PROVIDER_TCP_USERLAND ? m.epid != m.pid : m.eupid != m.upid;
+    pid_t owner_pid = (pid_t) m.epid;
+    uint64_t owner_upid = m.eupid;
+    if (!delegated && memcmp(m.euuid, m.uuid, 16) != 0) {
         /*
          * Delegated by executable UUID only (so_set_effective_uuid): the effective pid stays the holder's,
          * so the owner is the running process with that executable (seen: nsurlsessiond and cloudd).
          */
         char pids[256];
-        int found = find_processes_by_uuid(d->euuid, &owner_pid, pids, sizeof(pids));
+        int found = find_processes_by_uuid(m.euuid, &owner_pid, pids, sizeof(pids));
         if (found != 1) {
             char euuid[37];
-            format_uuid(d->euuid, euuid);
-            char *h = hex_alloc(d, sizeof(*d));
+            format_uuid(m.euuid, euuid);
+            char *h = hex_alloc(m.desc, m.desc_len);
             log_warn("Flow %s:%u -> %s:%u of pid %u (%s) is delegated to executable %s, run by %d processes [%s], "
                      "not answering: provider=%u descriptor=%s",
-                     q->saddr, q->sport, q->daddr, q->dport, d->pid, d->pname, euuid, found, pids, match->provider, h);
+                     q->saddr, q->sport, q->daddr, q->dport, m.pid, m.pname, euuid, found, pids, m.provider, h);
             free(h);
             return;
         }
@@ -1122,8 +1266,8 @@ static void answer(const struct binding *b, const struct query *q, const struct 
     }
     struct process_info owner, delegate;
     memset(&delegate, 0, sizeof(delegate));
-    bool ok = resolve_process(owner_pid, owner_upid, d->euuid, "owner", &owner) &&
-              (!delegated || resolve_process((pid_t) d->pid, upid, d->uuid, "delegate", &delegate));
+    bool ok = resolve_process(owner_pid, owner_upid, m.euuid, "owner", &owner) &&
+              (!delegated || resolve_process((pid_t) m.pid, m.upid, m.uuid, "delegate", &delegate));
     if (ok) {
         struct writer *w = calloc(1, sizeof(struct writer));
         wr_u8(w, RESPONSE_TYPE);
@@ -1177,7 +1321,7 @@ static void handle_datagram(const struct binding *b) {
     }
     struct query q;
     memset(&q, 0, sizeof(q));
-    if (!parse_query(buf, (size_t) n, &q) || q.protocol != IPPROTO_TCP_VALUE) {
+    if (!parse_query(buf, (size_t) n, &q) || (q.protocol != IPPROTO_TCP_VALUE && q.protocol != IPPROTO_UDP_VALUE)) {
         char *h = hex_alloc(buf, (size_t) n);
         log_error("Unrecognized query from %s:%u: hex=%s", from_ip, ntohs(from.sin_port), h);
         free(h);

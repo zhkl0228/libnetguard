@@ -9,7 +9,7 @@
 
 set -euo pipefail
 
-VERSION=1.0.0
+VERSION=1.1.0
 PKG_NAME=com.github.zhkl0228.inspectorvpnd
 LABEL=com.github.zhkl0228.inspectorvpnd
 PREFIX=/var/jb

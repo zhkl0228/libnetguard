@@ -23,6 +23,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 public class ServiceSinkhole extends ProxyVpn implements InspectorVpn {
 
@@ -113,17 +115,50 @@ public class ServiceSinkhole extends ProxyVpn implements InspectorVpn {
 
     private Thread tunnelThread;
 
+    /**
+     * How long {@link #queryApplications} waits for the client's answer, counted from when the query was sent.
+     * acceptUdp sees a UDP flow right after its first datagram, while the query for it is still on its way;
+     * acceptTcp sees a TCP flow only after its handshake and first bytes, by when the answer has usually arrived.
+     * inspectorvpnd answers in about 10 ms over the LAN; the round trip to an iPhone on Wi-Fi has been seen at 87 ms.
+     */
+    private static final long DISCOVERY_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(300);
+
     @Override
     public Application[] queryApplications(int hash) {
-        Application[] applications = this.applications.get(hash);
-        if (applications != null) {
-            return applications;
-        } else {
-            return super.queryApplications(hash);
-        }
+        Discovery discovery = discoveries.get(hash);
+        Application[] applications = discovery == null ? null : discovery.await();
+        return applications == null ? super.queryApplications(hash) : applications;
     }
 
-    private final Map<Integer, Application[]> applications = new ConcurrentHashMap<>();
+    /** Discovery queries and answers, by {@link Packet#hashCode()}. */
+    private final Map<Integer, Discovery> discoveries = new ConcurrentHashMap<>();
+
+    /**
+     * Set by the client's first answer. Until then queries are neither recorded nor waited for: an iOS client
+     * without inspectorvpnd never answers, and every UDP flow would wait out the deadline.
+     */
+    private volatile boolean clientAnswers;
+
+    private static class Discovery {
+        private final long deadline = System.nanoTime() + DISCOVERY_WAIT_NANOS;
+        private final CountDownLatch answered = new CountDownLatch(1);
+        private volatile Application[] applications;
+
+        void answer(Application[] applications) {
+            this.applications = applications;
+            answered.countDown();
+        }
+
+        /** The answer, waiting for it until the deadline; null without one. */
+        Application[] await() {
+            try {
+                answered.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return applications;
+        }
+    }
 
     private class ApplicationDiscoverHandler implements Runnable, Closeable {
         private final DatagramSocket udp;
@@ -134,6 +169,9 @@ public class ServiceSinkhole extends ProxyVpn implements InspectorVpn {
             socketAddress = socket.getRemoteSocketAddress();
         }
         private void sendAllowed(Packet packet) {
+            if (clientAnswers) {
+                discoveries.put(packet.hashCode(), new Discovery());
+            }
             packet.sendAllowed(udp, socketAddress);
         }
         @Override
@@ -150,7 +188,8 @@ public class ServiceSinkhole extends ProxyVpn implements InspectorVpn {
                     byte[] data = Arrays.copyOf(buffer, datagramPacket.getLength());
                     try {
                         ApplicationDiscoveryResponse response = ApplicationDiscoveryResponse.decode(data);
-                        ServiceSinkhole.this.applications.put(response.hash, response.applications);
+                        discoveries.computeIfAbsent(response.hash, hash -> new Discovery()).answer(response.applications);
+                        clientAnswers = true;
                         log.debug("applications={}", Arrays.toString(response.applications));
                     } catch (IOException | RuntimeException e) {
                         log.warn("Invalid application discovery response from {}: {}", datagramPacket.getSocketAddress(), Hex.encodeHexString(data), e);
@@ -201,7 +240,7 @@ public class ServiceSinkhole extends ProxyVpn implements InspectorVpn {
 
             IOUtils.closeQuietly(socket);
             log.debug("Vpn thread shutting down");
-            applications.clear();
+            discoveries.clear();
 
             clients.remove(this);
 
@@ -320,6 +359,9 @@ public class ServiceSinkhole extends ProxyVpn implements InspectorVpn {
                 return redirectTcp(packet);
             }
             if (packet.version == Packet.IP_V4 && packet.protocol == Packet.UDP_PROTOCOL) { // udp ipv4
+                if (handler != null) {
+                    handler.sendAllowed(packet);
+                }
                 return redirectUdp(packet);
             } else if(packet.version == Packet.IP_V6) {
                 log.info("Disallow ipv6: packet={}", packet);
