@@ -11,6 +11,7 @@ import eu.faircode.netguard.Packet;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpRequest;
 
+import java.util.Arrays;
 import java.util.List;
 
 public class ConnectRequest implements com.github.netguard.vpn.ConnectRequest<AcceptTcpResult> {
@@ -86,7 +87,7 @@ public class ConnectRequest implements com.github.netguard.vpn.ConnectRequest<Ac
 
     @Override
     public AcceptTcpResult disconnect() {
-        System.err.printf("disconnectTcp serverIp=%s, port=%d, hostName=%s, applicationLayerProtocols=%s%n", this.serverIp, this.port, this.hostName, this.applicationLayerProtocols);
+        System.err.printf("disconnectTcp serverIp=%s, port=%d, hostName=%s, applicationLayerProtocols=%s, apps=%s%n", this.serverIp, this.port, this.hostName, this.applicationLayerProtocols, Arrays.toString(queryApplications()));
         return AcceptTcpResult.builder(AllowRule.DISCONNECT).build();
     }
 
