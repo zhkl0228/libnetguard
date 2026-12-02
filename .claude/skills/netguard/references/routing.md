@@ -48,6 +48,8 @@ AcceptTcpResult.builder(AllowRule.CONNECT_SSL)
         .configClientSSLContext(sslContext)              // SSLContext for the upstream TLS leg (fingerprint)
         .enableSocksProxy("1.2.3.4", 1080)               // go out via SOCKS, target addressed by IP
         .enableSocksProxyV5("127.0.0.1", 1080, host)     // go out via SOCKS5, target addressed by host name
+        .enableHttpsConnectProxy(HttpsConnectProxy.create("https://user:pass@proxy.example.com")
+                .withHeader("X-Name", "value"), host)    // go out via an HTTPS proxy (TLS, then CONNECT host:port)
         .redirectAddress("127.0.0.1", 8888)              // connect to this ip:port instead of the original
         .setForwardHandler(handler)                      // take over the raw byte streams, see raw-stream.md
         .build();
@@ -69,6 +71,10 @@ connectRequest.handle(customHandler)    // hand the client side to a CustomHandl
   `hostName`。2 参的 `enableSocksProxy` 不设，代理收到的是 IP。
 - SOCKS 以外的代理类型（`Proxy.Type.HTTP`）不支持，`enableSocksProxyV5(Proxy, ...)` 直接抛
   `IllegalArgumentException`。
+- HTTPS 代理用 `enableHttpsConnectProxy(HttpsConnectProxy, host)`：先和代理握 TLS（按代理主机名校验证书），
+  再在里面发 `CONNECT host:port`，带 `Proxy-Authorization: Basic`（URL 里的 `user:pass@`）和 `withHeader` 加的头，
+  等同 `curl -x https://user:pass@proxy --proxy-header 'Name: value'`。只认 `https://`，明文 http 代理不支持。
+  代理回的不是 200 时抛 `IOException`，消息里带代理回的响应头。`host` 为 null 时 CONNECT 的是 IP。
 - `CustomHandler` 只认 `connectRequest.handle(h)`；在别的 rule 的 builder 上 `setCustomHandler(h)`
   不会生效。
 

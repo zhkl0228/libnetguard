@@ -2,6 +2,7 @@ package com.github.netguard.vpn;
 
 import com.github.netguard.vpn.tcp.CustomHandler;
 import com.github.netguard.vpn.tcp.ForwardHandler;
+import com.github.netguard.vpn.tcp.HttpsConnectProxy;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
@@ -36,6 +37,15 @@ public class AcceptTcpResult {
             this.proxy = proxy;
             return setRedirectHost(remoteHost);
         }
+        private HttpsConnectProxy connectProxy;
+        /**
+         * Goes out through an HTTPS proxy with CONNECT, to remoteHost by name when given (else the redirect or
+         * original address)
+         */
+        public AcceptResultBuilder enableHttpsConnectProxy(HttpsConnectProxy connectProxy, String remoteHost) {
+            this.connectProxy = connectProxy;
+            return setRedirectHost(remoteHost);
+        }
         private String redirectAddress;
         private int redirectPort;
         @SuppressWarnings("unused")
@@ -58,7 +68,7 @@ public class AcceptTcpResult {
             return build(null);
         }
         public AcceptTcpResult build(String redirectHost) {
-            return new AcceptTcpResult(rule, proxy, redirectAddress, redirectPort,
+            return new AcceptTcpResult(rule, proxy, connectProxy, redirectAddress, redirectPort,
                     redirectHost == null ? this.redirectHost : redirectHost, sslContext,
                     needPrologueCount, customHandler, forwardHandler);
         }
@@ -90,6 +100,7 @@ public class AcceptTcpResult {
 
     private final AllowRule rule;
     private final Proxy socketProxy;
+    private final HttpsConnectProxy connectProxy;
     private final String redirectAddress;
     private final int redirectPort;
     private final String redirectHost;
@@ -98,10 +109,11 @@ public class AcceptTcpResult {
     public final CustomHandler customHandler;
     public final ForwardHandler forwardHandler;
 
-    private AcceptTcpResult(AllowRule rule, Proxy socketProxy, String redirectAddress, int redirectPort, String redirectHost,
+    private AcceptTcpResult(AllowRule rule, Proxy socketProxy, HttpsConnectProxy connectProxy, String redirectAddress, int redirectPort, String redirectHost,
                             SSLContext context, int needPrologueCount, CustomHandler customHandler, ForwardHandler forwardHandler) {
         this.rule = rule;
         this.socketProxy = socketProxy;
+        this.connectProxy = connectProxy;
         this.redirectAddress = redirectAddress;
         this.redirectPort = redirectPort;
         this.redirectHost = redirectHost;
@@ -117,6 +129,13 @@ public class AcceptTcpResult {
 
     public Proxy getSocketProxy() {
         return socketProxy;
+    }
+
+    /**
+     * The HTTPS proxy to go out through with CONNECT, null for none
+     */
+    public HttpsConnectProxy getConnectProxy() {
+        return connectProxy;
     }
 
     public String getRedirectAddress() {

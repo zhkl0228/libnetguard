@@ -368,6 +368,7 @@ public class SSLProxyV2 implements Runnable {
         ClientHelloRecord record = ExtensionServerName.parseServerNames(dataInput, remote);
         AllowRule allowRule = AllowRule.CONNECT_TCP;
         Proxy socketProxy = Proxy.NO_PROXY;
+        HttpsConnectProxy connectProxy = null;
         String redirectAddress = null;
         int redirectPort = 0;
         String redirectHost = null;
@@ -405,6 +406,7 @@ public class SSLProxyV2 implements Runnable {
             if (result != null) {
                 allowRule = result.getRule();
                 socketProxy = result.getSocketProxy();
+                connectProxy = result.getConnectProxy();
                 redirectAddress = result.getRedirectAddress();
                 redirectPort = result.getRedirectPort();
                 redirectHost = result.getRedirectHost();
@@ -419,7 +421,7 @@ public class SSLProxyV2 implements Runnable {
         if (socketProxy == null) {
             socketProxy = Proxy.NO_PROXY;
         }
-        log.debug("proxy remote={}, record={}, local={}, allowRule={}, socketProxy={}, redirect={}:{}", remote, record, local, allowRule, socketProxy, redirectAddress, redirectPort);
+        log.debug("proxy remote={}, record={}, local={}, allowRule={}, socketProxy={}, connectProxy={}, redirect={}:{}", remote, record, local, allowRule, socketProxy, connectProxy, redirectAddress, redirectPort);
         if (allowRule == AllowRule.DISCONNECT) {
             throw new IOException(packet.daddr + ":" + packet.dport + " is not allowed connect: hostName=" + record.hostName);
         }
@@ -429,9 +431,7 @@ public class SSLProxyV2 implements Runnable {
             Socket app = null;
             SSLSocket secureSocket = null;
             try {
-                app = new Socket(socketProxy);
-                InetSocketAddress address = createSocketAddress(socketProxy, redirectAddress, redirectPort, redirectHost);
-                app.connect(address, timeout);
+                app = connectUpstream(socketProxy, connectProxy, redirectAddress, redirectPort, redirectHost);
                 secureSocket = (SSLSocket) factory.createSocket(app, record.hostName == null ? remote.getAddress().getHostAddress() : record.hostName, redirectPort, true);
                 if (!record.applicationLayerProtocols.isEmpty()) {
                     setApplicationProtocols(secureSocket, record.applicationLayerProtocols.toArray(new String[0]));
@@ -490,9 +490,7 @@ public class SSLProxyV2 implements Runnable {
                 throw e;
             }
         } else {
-            try (Socket socket = new Socket(socketProxy)) {
-                InetSocketAddress address = createSocketAddress(socketProxy, redirectAddress, redirectPort, redirectHost);
-                socket.connect(address, timeout);
+            try (Socket socket = connectUpstream(socketProxy, connectProxy, redirectAddress, redirectPort, redirectHost)) {
                 if (connectListener != null) {
                     connectListener.onConnected(socket);
                 }
@@ -509,6 +507,23 @@ public class SSLProxyV2 implements Runnable {
                 }
             }
         }
+    }
+
+    /**
+     * The connection to the server: through the HTTPS proxy when there is one, the target by redirectHost if set
+     */
+    private Socket connectUpstream(Proxy socketProxy, HttpsConnectProxy connectProxy, String redirectAddress, int redirectPort, String redirectHost) throws IOException {
+        if (connectProxy != null) {
+            return connectProxy.connect(redirectHost == null ? redirectAddress : redirectHost, redirectPort, timeout);
+        }
+        Socket socket = new Socket(socketProxy);
+        try {
+            socket.connect(createSocketAddress(socketProxy, redirectAddress, redirectPort, redirectHost), timeout);
+        } catch (IOException e) {
+            socket.close();
+            throw e;
+        }
+        return socket;
     }
 
     private InetSocketAddress createSocketAddress(Proxy socketProxy, String redirectAddress, int redirectPort, String redirectHost) {
